@@ -1,34 +1,47 @@
-import os
-import json
-import asyncio
-import hmac
-
 from http.server import BaseHTTPRequestHandler
+import json
+import os
+import hmac
+import asyncio
+
 from aiogram import Bot
 from aiogram.types import Update
-
 from bot_core import dp
 
 
-class handler(BaseHTTPRequestHandler):
+async def process_update(data):
+    bot = Bot(token=os.environ["BOT_TOKEN"])
+    try:
+        update = Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot, update)
+    finally:
+        await bot.session.close()
 
-    def do_POST(self):
-        secret = os.getenv("WEBHOOK_SECRET", "")
-        received = self.headers.get(
-            "X-Telegram-Bot-Api-Secret-Token", ""
-        )
 
-        if not secret or not hmac.compare_digest(received, secret):
-            self.send_response(403)
-            self.end_headers()
-            return
+def handler(request):
+    if request.method == "GET":
+        return {
+            "statusCode": 200,
+            "body": "Bot ishlayapti"
+        }
 
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            data = json.loads(self.rfile.read(length))
+    if request.method != "POST":
+        return {"statusCode": 405, "body": "Method not allowed"}
 
-            async def process():
-                bot = Bot(token=os.environ["BOT_TOKEN"])
+    secret = os.getenv("WEBHOOK_SECRET", "")
+    received = request.headers.get(
+        "x-telegram-bot-api-secret-token", ""
+    )
+
+    if not secret or not hmac.compare_digest(received, secret):
+        return {"statusCode": 403, "body": "Forbidden"}
+
+    try:
+        data = request.get_json()
+        asyncio.run(process_update(data))
+        return {"statusCode": 200, "body": "OK"}
+    except Exception:
+        return {"statusCode": 500, "body": "Internal error"} Bot(token=os.environ["BOT_TOKEN"])
                 try:
                     update = Update.model_validate(
                         data,
