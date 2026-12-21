@@ -1,8 +1,3 @@
-"""Kino boti: foydalanuvchi kod yozadi, bot kinoni yuboradi.
-
-Admin botga video yuborishi yoki kanalga joylashi mumkin.
-Caption misoli: 0001 Joker
-"""
 import asyncio
 import logging
 import os
@@ -12,157 +7,249 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
-TOKEN = os.getenv("BOT_TOKEN", "")
-ADMINS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
 DB_PATH = os.getenv("DB_PATH", "movies.db")
 
 dp = Dispatcher()
 
 
-def run(sql, args=(), fetch=False):
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    try:
-        cur = con.execute(sql, args)
-        rows = cur.fetchall() if fetch else None
-        con.commit()
-        return rows
-    finally:
-        con.close()
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db():
-    run(
-        "CREATE TABLE IF NOT EXISTS movies("
-        "code TEXT PRIMARY KEY, file_id TEXT NOT NULL, "
-        "kind TEXT NOT NULL, title TEXT)"
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS movies (
+                code TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                title TEXT DEFAULT ''
+            )
+        """)
+
+
+def is_admin(message: Message):
+    return bool(
+        message.from_user
+        and message.from_user.id in ADMIN_IDS
     )
 
 
+def get_media(message: Message):
+    if message.video:
+        return message.video.file_id, "video"
+    if message.document:
+        return message.document.file_id, "document"
+    return None, None
+
+
 def save_movie(message: Message):
-    """Video/document file_id ni captiondagi kod va nom bilan bazaga yozadi."""
     caption = (message.caption or "").strip()
+
     if not caption:
         return None
 
     parts = caption.split(maxsplit=1)
     code = parts[0].strip()
-    title = parts[1].strip() if len(parts) > 1 else None
 
-    if message.video:
-        file_id, kind = message.video.file_id, "video"
-    elif message.document:
-        file_id, kind = message.document.file_id, "document"
-    else:
+    if not code.isdigit():
         return None
 
-    run(
-        "INSERT INTO movies(code, file_id, kind, title) VALUES(?,?,?,?) "
-        "ON CONFLICT(code) DO UPDATE SET file_id=excluded.file_id, "
-        "kind=excluded.kind, title=excluded.title",
-        (code, file_id, kind, title),
-    )
+    title = parts[1].strip() if len(parts) > 1 else ""
+    file_id, media_type = get_media(message)
+
+    if not file_id:
+        return None
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO movies (code, file_id, media_type, title)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(code) DO UPDATE SET
+                file_id=excluded.file_id,
+                media_type=excluded.media_type,
+                title=excluded.title
+        """, (code, file_id, media_type, title))
+
     return code
 
 
 async def send_movie(message: Message, code: str):
     code = code.strip()
-    rows = run("SELECT * FROM movies WHERE code = ?", (code,), fetch=True)
-    if not rows:
-        await message.answer("Kino topilmadi. Kodni tekshirib, qayta yuboring.")
+
+    with db() as conn:
+        movie = conn.execute(
+            "SELECT * FROM movies WHERE code = ?",
+            (code,)
+        ).fetchone()
+
+    if not movie:
+        await message.answer("Bu kod bo‘yicha kino topilmadi.")
         return
 
-    movie = rows[0]
-    caption = movie["title"] or None
-    if movie["kind"] == "video":
-        await message.answer_video(movie["file_id"], caption=caption)
+    title = (movie["title"] or "").strip()
+
+    if movie["media_type"] == "video":
+        await message.answer_video(
+            video=movie["file_id"],
+            caption=title or None
+        )
     else:
-        await message.answer_document(movie["file_id"], caption=caption)
+        await message.answer_document(
+            document=movie["file_id"],
+            caption=title or None
+        )
 
 
 @dp.message(CommandStart())
-async def start(message: Message, command: CommandObject):
+async def start_handler(message: Message, command: CommandObject):
     if command.args:
         await send_movie(message, command.args)
-        return
-    await message.answer(
-        "Salom! Kino kodini yozib yuboring, men kinoni sizga jo'nataman.\n"
-        "Kodni saytdan topasiz."
-    )
+    else:
+        await message.answer(
+            "Assalomu alaykum!\n\n"
+            "Kino kodini yuboring.\n"
+            "Masalan: 0001"
+        )
 
 
 @dp.message(Command("myid"))
-async def myid(message: Message):
-    await message.answer(f"Sizning ID: {message.from_user.id}")
+async def myid_handler(message: Message):
+    await message.answer(
+        f"Sizning Telegram ID: {message.from_user.id}"
+    )
 
 
-def is_admin(message: Message) -> bool:
-    return message.from_user is not None and message.from_user.id in ADMINS
-
-
-# Admin botga shaxsiy xabar orqali video yuborsa ham saqlanadi.
 @dp.message(F.video | F.document)
-async def admin_add(message: Message):
+async def upload_handler(message: Message):
     if not is_admin(message):
         return
-    code = save_movie(message)
-    if not code:
-        await message.answer("Izohga kod va nom yozing. Masalan: 0001 Joker")
-        return
-    await message.answer(f"Saqlandi. Kod: {code}")
 
-
-# Kanalga yangi joylangan video/document avtomatik saqlanadi.
-@dp.channel_post(F.video | F.document)
-async def save_channel_movie(message: Message):
     code = save_movie(message)
+
     if code:
-        logging.info("Kanal videosi saqlandi: %s", code)
+        await message.answer(f" Kino saqlandi!\nKod: {code}")
     else:
-        logging.warning("Kanal postida kodli caption topilmadi: %s", message.chat.id)
+        await message.answer(
+            "Video izohiga kod va nom yozing.\n"
+            "Masalan: 0001 Joker"
+        )
+
+
+@dp.channel_post(F.video | F.document)
+async def channel_handler(message: Message):
+    code = save_movie(message)
+
+    if code:
+        logging.info("Kino saqlandi: %s", code)
+    else:
+        logging.warning("Kanal posti saqlanmadi.")
+
+
+@dp.message(Command("rename"))
+async def rename_handler(message: Message, command: CommandObject):
+    if not is_admin(message):
+        return
+
+    if not command.args:
+        await message.answer(
+            "Ishlatish: /rename 0001 Joker"
+        )
+        return
+
+    parts = command.args.split(maxsplit=1)
+
+    if len(parts) < 2:
+        await message.answer("Kino nomini ham yozing.")
+        return
+
+    code, title = parts[0], parts[1].strip()
+
+    with db() as conn:
+        result = conn.execute(
+            "UPDATE movies SET title = ? WHERE code = ?",
+            (title, code)
+        )
+
+    if result.rowcount:
+        await message.answer("Kino nomi yangilandi.")
+    else:
+        await message.answer("Bunday kod topilmadi.")
 
 
 @dp.message(Command("list"))
-async def list_movies(message: Message):
+async def list_handler(message: Message):
     if not is_admin(message):
         return
-    rows = run("SELECT code, title FROM movies ORDER BY code", fetch=True)
-    if not rows:
-        await message.answer("Kino yo'q.")
+
+    with db() as conn:
+        movies = conn.execute(
+            "SELECT code, title FROM movies ORDER BY code"
+        ).fetchall()
+
+    if not movies:
+        await message.answer("Bazaga kino qo‘shilmagan.")
         return
-    text = "\n".join(f"{r['code']} - {r['title'] or ''}" for r in rows)
-    await message.answer(text[:4000])
+
+    result = "\n".join(
+        f'{m["code"]} — {m["title"] or "Nomsiz"}'
+        for m in movies
+    )
+
+    for i in range(0, len(result), 4000):
+        await message.answer(result[i:i + 4000])
 
 
 @dp.message(Command("del"))
-async def delete_movie(message: Message, command: CommandObject):
+async def delete_handler(message: Message, command: CommandObject):
     if not is_admin(message):
         return
+
     if not command.args:
-        await message.answer("Foydalanish: /del 0001")
+        await message.answer("Ishlatish: /del 0001")
         return
-    run("DELETE FROM movies WHERE code = ?", (command.args.strip(),))
-    await message.answer("O'chirildi.")
+
+    with db() as conn:
+        result = conn.execute(
+            "DELETE FROM movies WHERE code = ?",
+            (command.args.strip(),)
+        )
+
+    if result.rowcount:
+        await message.answer("Kino o‘chirildi.")
+    else:
+        await message.answer("Bunday kod topilmadi.")
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
-async def by_code(message: Message):
+async def code_handler(message: Message):
     await send_movie(message, message.text)
 
 
 async def main():
     if not TOKEN:
-        raise SystemExit("BOT_TOKEN topilmadi. Railway Variables ichida BOT_TOKEN bo'lishi kerak.")
+        raise RuntimeError("BOT_TOKEN sozlanmagan!")
+
     logging.basicConfig(level=logging.INFO)
     init_db()
-    bot = Bot(TOKEN)
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+    bot = Bot(token=TOKEN)
+
+    try:
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types()
+        )
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
