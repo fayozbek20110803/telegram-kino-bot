@@ -1,41 +1,68 @@
+
+
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
 ADMIN_IDS = {
-    int(x.strip())
-    for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
+    int(value.strip())
+    for value in os.getenv("ADMIN_IDS", "").split(",")
+    if value.strip().isdigit()
 }
+
 DB_PATH = os.getenv("DB_PATH", "movies.db")
 
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
 
 
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+# BUTTON YARATISH HOLATLARI
+class ButtonCreator(StatesGroup):
+    message_text = State()
+    button_name = State()
+    button_url = State()
+
+
+# DATABASE
+def db_execute(query, params=(), fetch=False):
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+
+    try:
+        cursor = connection.execute(query, params)
+        result = cursor.fetchall() if fetch else None
+        connection.commit()
+        return result
+    finally:
+        connection.close()
 
 
 def init_db():
-    with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS movies (
-                code TEXT PRIMARY KEY,
-                file_id TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                title TEXT DEFAULT ''
-            )
-        """)
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS movies (
+            code TEXT PRIMARY KEY,
+            file_id TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            title TEXT
+        )
+    """)
 
 
+# ADMIN TEKSHIRISH
 def is_admin(message: Message):
     return bool(
         message.from_user
@@ -43,15 +70,18 @@ def is_admin(message: Message):
     )
 
 
-def get_media(message: Message):
+# KINO SAQLASH
+def extract_media(message: Message):
     if message.video:
         return message.video.file_id, "video"
+
     if message.document:
         return message.document.file_id, "document"
+
     return None, None
 
 
-def save_movie(message: Message):
+def save_movie_post(message: Message):
     caption = (message.caption or "").strip()
 
     if not caption:
@@ -59,189 +89,400 @@ def save_movie(message: Message):
 
     parts = caption.split(maxsplit=1)
     code = parts[0].strip()
+    title = parts[1].strip() if len(parts) > 1 else ""
 
-    if not code.isdigit():
+    if not re.fullmatch(r"\d+", code):
         return None
 
-    title = parts[1].strip() if len(parts) > 1 else ""
-    file_id, media_type = get_media(message)
+    file_id, media_type = extract_media(message)
 
     if not file_id:
         return None
 
-    with db() as conn:
-        conn.execute("""
-            INSERT INTO movies (code, file_id, media_type, title)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(code) DO UPDATE SET
-                file_id=excluded.file_id,
-                media_type=excluded.media_type,
-                title=excluded.title
-        """, (code, file_id, media_type, title))
+    db_execute(
+        """
+        INSERT INTO movies (code, file_id, media_type, title)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(code) DO UPDATE SET
+            file_id=excluded.file_id,
+            media_type=excluded.media_type,
+            title=excluded.title
+        """,
+        (code, file_id, media_type, title)
+    )
 
     return code
 
 
-async def send_movie(message: Message, code: str):
-    code = code.strip()
+# KINO YUBORISH
+async def deliver_movie(message: Message, code: str):
+    rows = db_execute(
+        """
+        SELECT file_id, media_type, title
+        FROM movies
+        WHERE code = ?
+        """,
+        (code.strip(),),
+        fetch=True
+    )
 
-    with db() as conn:
-        movie = conn.execute(
-            "SELECT * FROM movies WHERE code = ?",
-            (code,)
-        ).fetchone()
-
-    if not movie:
+    if not rows:
         await message.answer("Bu kod bo‘yicha kino topilmadi.")
         return
 
-    title = (movie["title"] or "").strip()
+    movie = rows[0]
+
+    caption = (movie["title"] or "").strip()[:1024] or None
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="kinolar",
+                    url="https://t.me/UzbekTarjimaFilmbot?start"
+                )
+            ]
+        ]
+    )
 
     if movie["media_type"] == "video":
         await message.answer_video(
             video=movie["file_id"],
-            caption=title or None
+            caption=caption,
+            reply_markup=keyboard
         )
     else:
         await message.answer_document(
             document=movie["file_id"],
-            caption=title or None
+            caption=caption,
+            reply_markup=keyboard
         )
 
 
+# ==================================
+# BUTTON YARATISH
+# ==================================
+
+@dp.message(Command("button"))
+async def button_start(message: Message, state: FSMContext):
+    if not is_admin(message):
+        return
+
+    await state.clear()
+
+    await state.update_data(buttons=[])
+
+    await state.set_state(ButtonCreator.message_text)
+
+    await message.answer(
+        "Yangi xabar yaratish.\n\n"
+        "Xabar matnini yuboring:"
+    )
+
+
+@dp.message(ButtonCreator.message_text)
+async def button_message_text(
+    message: Message,
+    state: FSMContext
+):
+    if not message.text:
+        await message.answer("Xabar matnini yozing.")
+        return
+
+    await state.update_data(
+        message_text=message.text
+    )
+
+    await state.set_state(ButtonCreator.button_name)
+
+    await message.answer(
+        "1-tugma nomini kiriting:"
+    )
+
+
+@dp.message(ButtonCreator.button_name)
+async def button_name(
+    message: Message,
+    state: FSMContext
+):
+    if not message.text:
+        await message.answer("Tugma nomini yozing.")
+        return
+
+    data = await state.get_data()
+    buttons = data.get("buttons", [])
+
+    if len(buttons) >= 12:
+        await message.answer("12 ta tugma limiti tugadi.")
+        await send_created_button(message, state)
+        return
+
+    await state.update_data(
+        current_button_name=message.text.strip()
+    )
+
+    await state.set_state(ButtonCreator.button_url)
+
+    await message.answer(
+        "Tugma havolasini yuboring:\n\n"
+        "Masalan:\n"
+        "https://t.me/UzbekTarjimaFilmbot?start=1290"
+    )
+
+
+@dp.message(ButtonCreator.button_url)
+async def button_url(
+    message: Message,
+    state: FSMContext
+):
+    if not message.text:
+        await message.answer("Havolani matn ko‘rinishida yuboring.")
+        return
+
+    url = message.text.strip()
+
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        await message.answer(
+            "Havola noto‘g‘ri. https:// bilan boshlansin."
+        )
+        return
+
+    data = await state.get_data()
+    buttons = data.get("buttons", [])
+
+    buttons.append({
+        "name": data["current_button_name"],
+        "url": url
+    })
+
+    await state.update_data(buttons=buttons)
+
+    count = len(buttons)
+
+    if count >= 12:
+        await send_created_button(message, state)
+        return
+
+    await state.set_state(ButtonCreator.button_name)
+
+    await message.answer(
+        f"{count} ta tugma tayyor.\n\n"
+        "Yana tugma qo‘shish uchun nomini yozing.\n"
+        "Yoki /done yozib xabarni yuboring."
+    )
+
+# TAYYOR XABARNI TUGMALAR BILAN YUBORISH
+async def send_created_button(
+    message: Message,
+    state: FSMContext
+):
+    data = await state.get_data()
+
+    text = data.get("message_text", "")
+    buttons = data.get("buttons", [])
+
+    keyboard_rows = []
+
+    # HAR BIR QATORDA 4 TADAN TUGMA
+    for i in range(0, len(buttons), 4):
+        row = []
+
+        for item in buttons[i:i + 4]:
+            row.append(
+                InlineKeyboardButton(
+                    text=item["name"],
+                    url=item["url"]
+                )
+            )
+
+        keyboard_rows.append(row)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=keyboard_rows
+    )
+
+    await message.answer(
+        text,
+        reply_markup=keyboard
+    )
+
+    await message.answer(
+        f"Xabar yuborildi. Tugmalar soni: {len(buttons)} ta."
+    )
+
+    await state.clear()
+
+
+# TUGMALARNI TUGATISH
+@dp.message(Command("done"))
+async def button_done(
+    message: Message,
+    state: FSMContext
+):
+    if not is_admin(message):
+        return
+
+    current_state = await state.get_state()
+
+    if current_state != ButtonCreator.button_name.state:
+        await message.answer(
+            "Avval /button buyrug‘i bilan boshlang."
+        )
+        return
+
+    data = await state.get_data()
+
+    if not data.get("buttons"):
+        await message.answer(
+            "Avval kamida bitta tugma qo‘shing."
+        )
+        return
+
+    await send_created_button(message, state)
+
+
+# BEKOR QILISH
+@dp.message(Command("cancel"))
+async def cancel_button(
+    message: Message,
+    state: FSMContext
+):
+    if not is_admin(message):
+        return
+
+    await state.clear()
+
+    await message.answer(
+        "Xabar yaratish bekor qilindi."
+    )
+
+
+# ==================================
+# ASOSIY BOT BUYRUQLARI
+# ==================================
+
 @dp.message(CommandStart())
-async def start_handler(message: Message, command: CommandObject):
+async def start_handler(
+    message: Message,
+    command: CommandObject
+):
     if command.args:
-        await send_movie(message, command.args)
+        await deliver_movie(message, command.args)
     else:
         await message.answer(
-            "Assalomu alaykum!\n\n"
-            "Kino kodini yuboring.\n"
-            "Masalan: 0001"
+            "Assalomu alaykum!\n"
+            "Kino kodini yuboring. Masalan: 0001"
         )
 
 
 @dp.message(Command("myid"))
-async def myid_handler(message: Message):
-    await message.answer(
-        f"Sizning Telegram ID: {message.from_user.id}"
-    )
+async def my_id_handler(message: Message):
+    if message.from_user:
+        await message.answer(
+            f"Telegram ID: {message.from_user.id}"
+        )
 
 
+# ADMIN BOTGA VIDEO YUBORSA
 @dp.message(F.video | F.document)
-async def upload_handler(message: Message):
+async def admin_upload_handler(message: Message):
     if not is_admin(message):
         return
 
-    code = save_movie(message)
+    code = save_movie_post(message)
 
     if code:
-        await message.answer(f" Kino saqlandi!\nKod: {code}")
+        await message.answer(
+            f"Kino saqlandi. Kod: {code}"
+        )
     else:
         await message.answer(
             "Video izohiga kod va nom yozing.\n"
-            "Masalan: 0001 Joker"
+            "Misol: 0001 Joker"
         )
 
 
+# KANALDAN KINOLARNI SAQLASH
 @dp.channel_post(F.video | F.document)
-async def channel_handler(message: Message):
-    code = save_movie(message)
+async def channel_post_handler(message: Message):
+    code = save_movie_post(message)
 
     if code:
-        logging.info("Kino saqlandi: %s", code)
-    else:
-        logging.warning("Kanal posti saqlanmadi.")
-
-
-@dp.message(Command("rename"))
-async def rename_handler(message: Message, command: CommandObject):
-    if not is_admin(message):
-        return
-
-    if not command.args:
-        await message.answer(
-            "Ishlatish: /rename 0001 Joker"
-        )
-        return
-
-    parts = command.args.split(maxsplit=1)
-
-    if len(parts) < 2:
-        await message.answer("Kino nomini ham yozing.")
-        return
-
-    code, title = parts[0], parts[1].strip()
-
-    with db() as conn:
-        result = conn.execute(
-            "UPDATE movies SET title = ? WHERE code = ?",
-            (title, code)
+        logging.info(
+            "Kanal videosi saqlandi: %s",
+            code
         )
 
-    if result.rowcount:
-        await message.answer("Kino nomi yangilandi.")
-    else:
-        await message.answer("Bunday kod topilmadi.")
 
-
+# KINOLAR RO‘YXATI
 @dp.message(Command("list"))
 async def list_handler(message: Message):
     if not is_admin(message):
         return
 
-    with db() as conn:
-        movies = conn.execute(
-            "SELECT code, title FROM movies ORDER BY code"
-        ).fetchall()
+    rows = db_execute(
+        "SELECT code, title FROM movies ORDER BY code",
+        fetch=True
+    )
 
-    if not movies:
-        await message.answer("Bazaga kino qo‘shilmagan.")
+    if not rows:
+        await message.answer(
+            "Bazaga hali kino qo‘shilmagan."
+        )
         return
 
     result = "\n".join(
-        f'{m["code"]} — {m["title"] or "Nomsiz"}'
-        for m in movies
+        f'{row["code"]} — {row["title"] or "Nomsiz"}'
+        for row in rows
     )
 
-    for i in range(0, len(result), 4000):
-        await message.answer(result[i:i + 4000])
+    await message.answer(result[:4000])
 
 
+# KINO O‘CHIRISH
 @dp.message(Command("del"))
-async def delete_handler(message: Message, command: CommandObject):
+async def delete_handler(
+    message: Message,
+    command: CommandObject
+):
     if not is_admin(message):
         return
 
     if not command.args:
-        await message.answer("Ishlatish: /del 0001")
+        await message.answer(
+            "Ishlatish: /del 0001"
+        )
         return
 
-    with db() as conn:
-        result = conn.execute(
-            "DELETE FROM movies WHERE code = ?",
-            (command.args.strip(),)
-        )
+    db_execute(
+        "DELETE FROM movies WHERE code = ?",
+        (command.args.strip(),)
+    )
 
-    if result.rowcount:
-        await message.answer("Kino o‘chirildi.")
-    else:
-        await message.answer("Bunday kod topilmadi.")
+    await message.answer("Kino o‘chirildi.")
 
 
+# FOYDALANUVCHI KOD YUBORSA
 @dp.message(F.text & ~F.text.startswith("/"))
 async def code_handler(message: Message):
-    await send_movie(message, message.text)
+    await deliver_movie(message, message.text)
 
+
+# ==================================
+# BOTNI ISHGA TUSHIRISH
+# ==================================
 
 async def main():
     if not TOKEN:
-        raise RuntimeError("BOT_TOKEN sozlanmagan!")
+        raise RuntimeError(
+            "Railway Variables ichida BOT_TOKEN kiritilmagan."
+        )
 
     logging.basicConfig(level=logging.INFO)
+
     init_db()
 
-    bot = Bot(token=TOKEN)
+    bot = Bot(TOKEN)
 
     try:
         await dp.start_polling(
