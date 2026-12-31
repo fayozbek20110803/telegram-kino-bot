@@ -94,15 +94,21 @@ def from_channel(message: Message, username: str):
 
 # ========== KINO SAQLASH ==========
 def parse_caption(caption):
-    """'0005 Temir odam' yoki oxirgi qatorda kod."""
+    """'0001 Joker', 'Joker' + '0001', 'Kod: 0001', 'Joker 0001' yoki faqat '0001'."""
     lines = [x.strip() for x in (caption or "").splitlines() if x.strip()]
-    if not lines:
-        return None, None
-    first = re.match(r"^(\d+)\s+(.+)$", lines[0])
-    if first:
-        return first.group(1), " ".join([first.group(2)] + lines[1:])
-    if len(lines) > 1 and lines[-1].isdigit():
-        return lines[-1], " ".join(lines[:-1])
+    patterns = (
+        r"\bkod(?:i)?\b\W*(\d+)",     # Kod: 0001
+        r"^\W*(\d+)\W*$",              # alohida qatorda 0001
+        r"^(\d+)(?=[\s.,):|\-]+)",      # 0001 Joker
+        r"(?<=\s)#?(0\d+)\W*$",         # Joker 0001
+    )
+    for pattern in patterns:
+        for i, line in enumerate(lines):
+            found = re.search(pattern, line, re.IGNORECASE)
+            if found:
+                rest = (line[:found.start()] + line[found.end():]).strip(" .,):|-#")
+                title = " ".join(x for x in lines[:i] + [rest] + lines[i + 1:] if x)
+                return found.group(1), title
     return None, None
 
 
@@ -177,8 +183,17 @@ async def collection_callback(callback: CallbackQuery):
 
 
 # ========== KANALLAR ==========
+last_posts = []  # /holat uchun oxirgi kanal xabarlari
+
+
+@dp.edited_channel_post()
 @dp.channel_post()
 async def channel_handler(message: Message):
+    code = parse_caption(message.caption)[0]
+    last_posts.append(f"@{message.chat.username} | {message.content_type} | kod: {code}")
+    del last_posts[:-5]
+    logging.info("Kanal xabari: %s", last_posts[-1])
+
     if from_channel(message, FILM1):
         parsed = parse_collection(message.text)
         if parsed:
@@ -192,7 +207,7 @@ async def channel_handler(message: Message):
             save_movie(message, 1)
     elif from_channel(message, FILM2):
         save_movie(message, 2)
-    elif from_channel(message, FILM4):
+    elif from_channel(message, FILM4) and not message.edit_date:
         await broadcast(message)
 
 
@@ -286,6 +301,27 @@ def cmd(name):
     return Command(name, ignore_case=True)
 
 
+@dp.message(cmd("holat"), F.func(is_admin))
+async def status(message: Message):
+    bot = message.bot
+    me = await bot.get_me()
+    lines = [f"Bot: @{me.username}",
+             f"Inline: {'yoqilgan' if me.supports_inline_queries else 'O‘CHIQ (/setinline)'}"]
+    for name in (FILM1, FILM2, FILM4):
+        try:
+            chat = await bot.get_chat(f"@{name}")
+            member = await bot.get_chat_member(chat.id, me.id)
+            lines.append(f"@{name}: {member.status.value}")
+        except Exception as e:
+            lines.append(f"@{name}: XATO - {e}")
+    for source in (1, 2):
+        count = db("SELECT COUNT(*) AS n FROM films WHERE source=?", (source,))[0]["n"]
+        lines.append(f"Film {source} bazada: {count} ta")
+    lines.append("Oxirgi kanal xabarlari:")
+    lines += last_posts or ["hali kelmagan"]
+    await message.answer("\n".join(lines))
+
+
 @dp.message(cmd("tugma"), F.func(is_admin))
 async def tugma_start(message: Message, state: FSMContext):
     await state.set_state(Edit.menu)
@@ -295,16 +331,20 @@ async def tugma_start(message: Message, state: FSMContext):
                     "Ichiga tugma qo‘shish uchun avval o‘sha tugmani bosing.")
 
 
-@dp.message(cmd("button"), StateFilter(Edit), F.func(is_admin))
+@dp.message(cmd("button"), F.func(is_admin))
 async def add_start(message: Message, state: FSMContext):
     await state.set_state(Edit.name)
     await message.answer("✏️ Tugma nomini yuboring:")
 
 
-@dp.message(cmd("delete"), StateFilter(Edit), F.func(is_admin))
+@dp.message(cmd("delete"), F.func(is_admin))
 async def delete_start(message: Message, state: FSMContext):
+    folder = get_folder(message.from_user.id)
+    if not children(folder):
+        await message.answer("Bu bo‘limda o‘chiriladigan tugma yo‘q.")
+        return
     await state.set_state(Edit.delete)
-    await message.answer("🗑 O‘chiriladigan tugmani bosing (ichidagilari ham o‘chadi):")
+    await show_menu(message, folder, "🗑 O‘chiriladigan tugmani bosing (ichidagilari ham o‘chadi):")
 
 
 @dp.message(cmd("cancel"), StateFilter(Edit), F.func(is_admin))
@@ -418,6 +458,7 @@ async def main():
     init_db()
     bot = Bot(TOKEN)
     try:
+        await bot.delete_webhook()  # webhook qolgan bo'lsa, polling ishlamaydi
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
