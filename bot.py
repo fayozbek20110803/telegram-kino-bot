@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import sqlite3
-from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
@@ -13,9 +12,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery, InlineQueryResultArticle,
     InlineQueryResultCachedDocument, InlineQueryResultCachedPhoto,
-    InlineQueryResultCachedVideo, InlineQueryResultsButton, KeyboardButton,
+    InlineQueryResultCachedVideo, InlineQueryResultsButton, InputTextMessageContent, KeyboardButton,
     Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 
@@ -31,7 +30,32 @@ FILM4 = "uzbektarjimafilmlarbot_4"  # hamma foydalanuvchiga xabar
 
 ADMIN_URL = "https://t.me/x_fayozbek_m"
 SITE_URL = "https://uzbektarjimafilimlar.vercel.app/"
-SHARE_TEXT = "🎬 Uzbek tarjima filmlar boti! Kino kodini yuboring yoki menyudan tanlang 🍿"
+SHARE_TEXT = """🎬 UzbekTarjimaFilmbot — O‘zbek tilidagi kinolar olamiga xush kelibsiz! 🍿
+
+Sevimli filmlaringizni topish va tomosha qilish endi yanada oson! 🤩
+
+🎥 Bot imkoniyatlari:
+
+🔍 Kino nomi yoki maxsus kodi orqali qidirish.
+
+🎞️ Turli janrdagi filmlar va multfilmlarni topish.
+
+📚 Kino to‘plamlaridan foydalanish.
+
+⚡ Maxsus kod orqali kerakli kinoni tezda olish.
+
+🍿 Sevimli filmlaringizni bir joyda topish.
+
+📲 Botdan foydalanish juda oddiy:
+
+1. Botga kiring.
+2. Kino kodini yoki nomini yuboring.
+3. Kerakli filmni toping.
+4. Maroqli tomosha qiling! 🎉
+
+💛 UzbekTarjimaFilmbot — kinolar bir joyda, zavq esa cheksiz!
+
+🎬 Yaxshi tomosha tilaymiz! 🍿"""
 
 BACK = "⬅️ Orqaga"
 HOME = "🔝 Asosiy menyu"
@@ -62,6 +86,8 @@ def init_db():
     db("""CREATE TABLE IF NOT EXISTS films (
         source INTEGER, code TEXT, file_id TEXT NOT NULL,
         media_type TEXT NOT NULL, title TEXT, PRIMARY KEY (source, code))""")
+    if "links" not in [c["name"] for c in db("PRAGMA table_info(films)")]:
+        db("ALTER TABLE films ADD COLUMN links TEXT")
     db("CREATE TABLE IF NOT EXISTS collections (code TEXT PRIMARY KEY, title TEXT NOT NULL)")
     db("""CREATE TABLE IF NOT EXISTS collection_buttons (
         id INTEGER PRIMARY KEY AUTOINCREMENT, collection_code TEXT NOT NULL,
@@ -112,8 +138,24 @@ def parse_caption(caption):
     return None, None
 
 
+LINK_LINE = re.compile(r"^\s*(\d+)\s*[.)\-]\s*(https?://\S+)\s*$", re.IGNORECASE)
+
+
+def split_links(caption):
+    """'1.https://...' qatorlarini izohdan ajratib oladi."""
+    text, links = [], []
+    for line in (caption or "").splitlines():
+        found = LINK_LINE.match(line)
+        if found:
+            links.append(found.groups())
+        else:
+            text.append(line)
+    return "\n".join(text), links[:96]
+
+
 def save_movie(message: Message, source: int):
-    code, title = parse_caption(message.caption)
+    text, links = split_links(message.caption)
+    code, title = parse_caption(text)
     if message.photo:
         file_id, media_type = message.photo[-1].file_id, "photo"
     elif message.video:
@@ -124,18 +166,21 @@ def save_movie(message: Message, source: int):
         return None
     if not code:
         return None
-    db("INSERT OR REPLACE INTO films VALUES (?, ?, ?, ?, ?)",
-       (source, code, file_id, media_type, title))
+    db("INSERT OR REPLACE INTO films (source, code, file_id, media_type, title, links) "
+       "VALUES (?, ?, ?, ?, ?, ?)",
+       (source, code, file_id, media_type, title, "\n".join(f"{n} {u}" for n, u in links)))
     return code
 
 
 # ========== KINO YUBORISH ==========
-def share_keyboard(code, source=1):
-    start = code if source == 1 else f"f2_{code}"
-    link = f"https://t.me/{BOT_USERNAME}?start={start}"
-    url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(SHARE_TEXT, safe='')}"
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="📤 Do‘stlarga ulashish", url=url)]])
+def movie_keyboard(movie):
+    keys = [InlineKeyboardButton(text=name, url=url) for name, url in
+            (line.split(" ", 1) for line in (movie["links"] or "").splitlines())]
+    rows = [keys[i:i + 4] for i in range(0, len(keys), 4)]
+    ref = movie["code"] if movie["source"] == 1 else f"f2_{movie['code']}"
+    rows.append([InlineKeyboardButton(text="📤 Do‘stlarga ulashish",
+                                      switch_inline_query=f"share:{ref}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def deliver_movie(bot: Bot, chat_id: int, code: str, source: int = 1):
@@ -147,7 +192,7 @@ async def deliver_movie(bot: Bot, chat_id: int, code: str, source: int = 1):
     send = {"photo": bot.send_photo, "video": bot.send_video,
             "document": bot.send_document}[movie["media_type"]]
     await send(chat_id, movie["file_id"], caption=(movie["title"] or "")[:900],
-               reply_markup=share_keyboard(code, source), protect_content=True)
+               reply_markup=movie_keyboard(movie), protect_content=True)
 
 
 # ========== TO'PLAMLAR ==========
@@ -431,6 +476,16 @@ async def admin_upload(message: Message):
 @dp.inline_query()
 async def inline_search(query: InlineQuery):
     text = query.query.strip()
+    share = re.fullmatch(r"share:((?:f2_)?\d+)", text)
+    if share:
+        link = f"https://t.me/{BOT_USERNAME}?start={share.group(1)}"
+        await query.answer([InlineQueryResultArticle(
+            id="share", title="📤 Kinoni ulashish", description="Yuborish uchun bosing",
+            input_message_content=InputTextMessageContent(message_text=SHARE_TEXT),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🎬 Kinoni ko‘rish", url=link)]]))],
+            cache_time=1, is_personal=True)
+        return
     if not text:
         await query.answer([], cache_time=1, is_personal=True,
                            button=InlineQueryResultsButton(text="Kino nomini yozing", start_parameter="menu"))
@@ -440,7 +495,7 @@ async def inline_search(query: InlineQuery):
     results = []
     for m in rows:
         title = (m["title"] or f"Kino {m['code']}")[:256]
-        common = dict(id=f"f2_{m['code']}"[:64], caption=title, reply_markup=share_keyboard(m["code"], 2))
+        common = dict(id=f"f2_{m['code']}"[:64], caption=title, reply_markup=movie_keyboard(m))
         if m["media_type"] == "photo":
             results.append(InlineQueryResultCachedPhoto(photo_file_id=m["file_id"], title=title, **common))
         elif m["media_type"] == "video":
